@@ -14,7 +14,13 @@ import httpx
 READY_POLL_INTERVAL = 0.5
 
 
-def wait_server_ready(endpoint_uri: str, process, label: str, timeout: float) -> None:
+def wait_server_ready(
+    endpoint_uri: str,
+    process,
+    label: str,
+    timeout: float,
+    headers: dict | None = None,
+) -> None:
     """Block until a spawned server starts accepting requests on its endpoint.
 
     Blocks (off the event loop; loadModel runs in a worker thread) until GET
@@ -27,7 +33,7 @@ def wait_server_ready(endpoint_uri: str, process, label: str, timeout: float) ->
         if process is not None and process.poll() is not None:
             raise RuntimeError(f"{label} exited before becoming ready")
         try:
-            resp = httpx.get(endpoint_uri + "/models")
+            resp = httpx.get(endpoint_uri + "/models", headers=headers)
             if resp.status_code == 200:
                 return
         except httpx.HTTPError:

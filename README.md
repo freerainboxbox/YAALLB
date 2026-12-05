@@ -4,7 +4,7 @@
 
 A VRAM-aware LLM load balancer, quick and dirty, to point to your existing LLM runners.
 
-Currently targets LM Studio, antirez/ds4, llama.cpp, and dflash-mlx. More may be supported later.
+Currently targets LM Studio, antirez/ds4, llama.cpp, dflash-mlx, mlx-lm, mlx-vlm, and oMLX. More may be supported later.
 
 You can specify a VRAM limit on your Apple Silicon Mac in MB, and YAALLB will set `iogpu.wired_limit_mb` to that limit and respect your memory by evicting the least-impact resident models when a new load would exceed the budget.
 
@@ -15,7 +15,7 @@ main.py            FastAPI app, OpenAI-compatible routes, CLI launcher
 scheduling.py      VRAM-aware model scheduler and eviction
 log.py             Colored, ISO-timestamped logging to stderr
 abstractions/      Base types: Provider, Model, ModelDescriptor, LoadOptions; routing
-providers/         Concrete providers: LMStudioProvider, DwarfStarProvider, LlamaCppProvider, DflashProvider
+providers/         Concrete providers: LMStudioProvider, DwarfStarProvider, LlamaCppProvider, DflashProvider, MlxLmProvider, MlxVlmProvider, OmlxProvider
 tools/             ds4_estimate.c + ds4_spec_probe.c + ds4-estimate.mk: footprint estimator built inside your ds4 tree
 config.json        Provider instances per type ("lms", "ds4", "llama_cpp", ...)
 tests/             pytest suite
@@ -125,6 +125,7 @@ consumed locally, never forwarded to the upstream API:
   refusing them; the endpoint is streaming-only by default.
 - `supports_streaming` — `false` marks a model that physically cannot stream
   (e.g. a diffusion LLM); such a model rejects `stream: true` requests.
+- `vram_mib` — manual VRAM estimate override in MiB for `mlx-lm`, `mlx-vlm`, and `omlx` models.
 
 Two top-level keys control VRAM. `wired_limit_mb` (default `24576`) is the
 hardware Metal VRAM cap YAALLB writes to `iogpu.wired_limit_mb` on startup.
@@ -914,13 +915,84 @@ On unload YAALLB sends **SIGINT first** (dflash's only clean teardown path —
 `KeyboardInterrupt` → HTTP shutdown + L2 cache flush), escalating to
 SIGTERM/SIGKILL on timeout.
 
+#### mlx-lm
+
+`mlx-lm` spawns `mlx_lm.server` on load and terminates the process on unload.
+Each instance serves one model under `alias`.
+YAALLB resolves bare binaries from `UV_TOOL_BIN_DIR` and `~/.local/bin` before `PATH`, so a `uv tool install mlx-lm` binary takes precedence over `.venv/bin`.
+
+| key              | default         | required                                                                   |
+| ---------------- | --------------- | -------------------------------------------------------------------------- |
+| `model_ref`      | —               | yes — local model directory or HuggingFace repo ID                         |
+| `alias`          | —               | yes — OpenAI model ID that this instance publishes                         |
+| `host`           | `127.0.0.1`     | no — bind address and reverse-proxy target                                 |
+| `port`           | `8080`          | no — bind port and reverse-proxy target                                    |
+| `binary`         | `mlx_lm.server` | no — program to run (resolved from uv tools, then PATH)                    |
+| `ctx_length`     | —               | no — provider-level context length                                         |
+| `options`        | `{}`            | no — `mlx_lm.server` flag overrides (for example `kv_bits`, `draft_model`) |
+| `extra_options`  | —               | no — extra raw flags appended verbatim                                     |
+| `env`            | `{}`            | no — extra environment variables for the child process                     |
+| `ready_timeout`  | `120`           | no — seconds to wait for HTTP readiness                                    |
+| `vram_overrides` | `{}`            | no — map of model ID to manual VRAM override in MiB                        |
+| `vram_mib`       | —               | no — provider-level manual VRAM override in MiB                            |
+
+YAALLB rewrites the upstream `model` field to `"default_model"` so `mlx_lm.server` uses the preloaded `--model`, `--adapter-path`, and `--draft-model`.
+On unload, YAALLB sends SIGINT first so `mlx_lm.server` exits cleanly, then escalates to SIGTERM and SIGKILL on timeout.
+
+VRAM estimation checks manual overrides first (`model_overrides.<id>.vram_mib`, then `vram_overrides.<id>`, then `vram_mib`).
+Without an override, YAALLB reads `config.json` and safetensors headers directly (zero weight I/O) and adds analytical KV cache plus a 1.15x working-set factor.
+`mlx-lm` does not support engram disk offloading, so every checkpoint tensor counts toward VRAM.
+
+#### mlx-vlm
+
+`mlx-vlm` spawns `mlx_vlm.server` on load and terminates the process on unload.
+Each instance serves one model under `alias` and accepts the same config keys as `mlx-lm` (plus `api_key`, passed via `--api-key`, and `ready_timeout` defaulting to `300`).
+
+Because `mlx_vlm.server` preloads `--model` in the background, YAALLB polls `GET /health` until `model_ready` is `true` and fails fast if `preload_failures` is non-empty.
+YAALLB rewrites the upstream `model` field to the exact `--model` path so `mlx_vlm.server` reuses its cached model.
+VRAM estimation uses the same override and safetensors-header path as `mlx-lm` with no engram disk offloading.
+When a bundled MTP `draft_model` equals `model_ref`, YAALLB counts the checkpoint once.
+
+#### omlx
+
+`omlx` spawns `omlx serve` on load and terminates the process on unload.
+Each instance serves one model under `alias` and passes `--headless` by default (set `options.headless` to `false` to disable).
+
+| key              | default     | required                                                                          |
+| ---------------- | ----------- | --------------------------------------------------------------------------------- |
+| `model_ref`      | —           | yes — local model directory, `model_dir` entry, or HF repo ID                     |
+| `alias`          | —           | yes — OpenAI model ID that this instance publishes                                |
+| `model_dir`      | inferred    | no — parent directory for `--model-dir` (defaults to parent of local `model_ref`) |
+| `host`           | `127.0.0.1` | no — bind address and reverse-proxy target                                        |
+| `port`           | `8000`      | no — bind port and reverse-proxy target                                           |
+| `binary`         | `omlx`      | no — program to run (resolved from uv tools, then PATH)                           |
+| `api_key`        | —           | no — API key passed via `--api-key` and `Authorization` header                    |
+| `ctx_length`     | —           | no — provider-level context length                                                |
+| `options`        | `{}`        | no — `omlx serve` flag overrides (`memory_guard`, `no_cache`, `hf_cache`, ...)    |
+| `extra_options`  | —           | no — extra raw flags appended verbatim                                            |
+| `env`            | `{}`        | no — extra environment variables for the child process                            |
+| `ready_timeout`  | `120`       | no — seconds to wait for HTTP startup                                             |
+| `load_timeout`   | `300`       | no — timeout for `POST /v1/models/{id}/load`                                      |
+| `load_max_wait`  | `600`       | no — polling deadline if the load call times out or returns 409                   |
+| `vram_overrides` | `{}`        | no — map of model ID to manual VRAM override in MiB                               |
+| `vram_mib`       | —           | no — provider-level manual VRAM override in MiB                                   |
+
+After `omlx serve` answers `/v1/models`, YAALLB reads `/v1/models/status` to match the discovered model ID, calls `POST /v1/models/{id}/load`, and rewrites upstream requests to that ID.
+
+**Engram table disk offloading (`omlx` only)** — `omlx` streams large Engram and PLE n-gram lookup tables from SSD instead of holding them in Metal VRAM.
+YAALLB excludes those table tensors from the `omlx` VRAM total (adding a 32 MiB mmap allowance) while keeping backbone weights and small Engram projections resident:
+
+- **Qwen4 / Qwen4-Exp / Qwen3.8-Flash-Next** (`qwen4*` model types): tensors whose names contain `.ngram_embedding.` (covers unsharded, `shard_<N>`, `shards.<N>`, and `.<N>.` layouts plus scales and biases).
+- **DeepSeek V4.1 Flash** (`deepseek_v41`): keys listed in `omlx_deepseek_v41.engram_tables` (converted oMLX checkpoints) or tensors whose names contain `.engram.embed.` (original and MLX checkpoints).
+- **Tencent Hy4 Flash** (`hy_v4_flash`, `hy_v4`): tensors whose names contain `.engram_layer.multi_head_embedding.` (covers `embedding.weight`, `embedding.scales`, and `embedding.biases` while keeping `lookup_table` and projections).
+
 ## Graceful shutdown
 
 On exit (Ctrl-C/SIGTERM), YAALLB flushes queued and in-flight requests, then
 unloads every resident model: LM Studio instances get the unload API route
-called, and ds4/llama_cpp/dflash instances simply terminate their spawned
-server process.
+called, and spawned instances (`ds4`, `llama_cpp`, `dflash-mlx`, `mlx-lm`,
+`mlx-vlm`, `omlx`) terminate their server process.
 
 ## Roadmap
 
-mlx-lm, mlx-vlm, oMLX, and cloud API providers should be supported eventually.
+Cloud API providers should be supported eventually.

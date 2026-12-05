@@ -38,6 +38,9 @@ from providers.dwarfstar import (
 )
 from providers.llama_cpp import LlamaCppProvider
 from providers.lmstudio import LMStudioProvider
+from providers.mlx_lm import MlxLmProvider
+from providers.mlx_vlm import MlxVlmProvider
+from providers.omlx import OmlxProvider
 from scheduling import ModelNotFound, Scheduler
 import uvicorn
 
@@ -59,21 +62,31 @@ DEFAULT_YAALLB_CONFIG = {
 #     model loaded until /v1/models already answers (wait_server_ready): by the
 #     time a request is forwarded, everything it says about this request is
 #     final. Retrying a deterministic 400 ten times only hides it.
-# llama_cpp and dflash-mlx keep being treated as still starting up on a non-200.
-_RELAYS_UPSTREAM_ERRORS = ("lms", "ds4")
+#   - mlx-vlm and omlx verify model readiness (/health model_ready=True and
+#     POST /v1/models/{id}/load) before loadModel returns, so any non-200 on
+#     /chat/completions is an upstream error for this request.
+# llama_cpp, dflash-mlx, and mlx-lm keep being treated as still starting up on a non-200.
+_RELAYS_UPSTREAM_ERRORS = ("lms", "ds4", "mlx-vlm", "omlx")
+
+# Spawned subprocess providers whose load_state tracks readiness on connection
+# and startup retries.
+_SPAWNED_PROVIDERS = ("llama_cpp", "ds4", "dflash-mlx", "mlx-lm", "mlx-vlm", "omlx")
 
 PROVIDER_TYPES = {
     "lms": LMStudioProvider,
     "ds4": DwarfStarProvider,
     "llama_cpp": LlamaCppProvider,
     "dflash-mlx": DflashProvider,
+    "mlx-lm": MlxLmProvider,
+    "mlx-vlm": MlxVlmProvider,
+    "omlx": OmlxProvider,
 }
 
 # YAALLB-internal per-model override keys: they configure YAALLB behavior
-# (ctx_length, on_start preload, streaming policy) and must never be forwarded
-# to the upstream chat-completions API.
+# (ctx_length, on_start preload, streaming policy, manual VRAM override) and
+# must never be forwarded to the upstream chat-completions API.
 INTERNAL_OVERRIDE_KEYS = frozenset(
-    {"ctx_length", "on_start", "allow_non_streaming", "supports_streaming"}
+    {"ctx_length", "on_start", "allow_non_streaming", "supports_streaming", "vram_mib"}
 )
 
 
@@ -661,9 +674,9 @@ async def chat_completions(body: dict):
                     )
                 except httpx.HTTPError as e:
                     await _aclose_quietly(client)
-                    # A spawned provider (llama_cpp/ds4/dflash-mlx) not answering
-                    # means its model isn't actually ready yet; track that load state.
-                    if provider._type_id in ("llama_cpp", "ds4", "dflash-mlx"):
+                    # A spawned provider not answering means its model isn't
+                    # actually ready yet; track that load state.
+                    if provider._type_id in _SPAWNED_PROVIDERS:
                         model._load_state = "loading"
                     failures = _bump_startup_failures(provider, f"connection error: {e}")
                 else:
@@ -671,7 +684,7 @@ async def chat_completions(body: dict):
                         provider.startup_failures = 0
                         # A spawned provider that transiently 4XX'd/errored was
                         # marked "loading"; a successful forward means it is ready.
-                        if provider._type_id in ("llama_cpp", "ds4", "dflash-mlx"):
+                        if provider._type_id in _SPAWNED_PROVIDERS:
                             model._load_state = "ready"
                         break
 
@@ -736,10 +749,10 @@ async def chat_completions(body: dict):
                         return
 
                     await _aclose_quietly(client)
-                    # A spawned provider (llama_cpp/dflash-mlx) returning non-200
-                    # means its model isn't actually ready yet; track that load
-                    # state so the retry below continues until readiness.
-                    if provider._type_id in ("llama_cpp", "dflash-mlx"):
+                    # A spawned provider returning non-200 (when not relaying
+                    # upstream errors) means its model isn't actually ready yet;
+                    # track that load state so the retry below continues.
+                    if provider._type_id in _SPAWNED_PROVIDERS:
                         model._load_state = "loading"
                     failures = _bump_startup_failures(
                         provider, f"upstream status {upstream.status_code}"
@@ -755,7 +768,7 @@ async def chat_completions(body: dict):
                 # provider whose model never became ready (load_state still
                 # "loading") is a readiness failure (model_not_ready), not a
                 # generic provider-start failure.
-                if provider._type_id in ("llama_cpp", "ds4", "dflash-mlx") and model.load_state != "ready":
+                if provider._type_id in _SPAWNED_PROVIDERS and model.load_state != "ready":
                     yield _sse_error(
                         "model_not_ready",
                         f"model `{model_id}` is not ready on "
