@@ -41,6 +41,7 @@ from providers.lmstudio import LMStudioProvider
 from providers.mlx_lm import MlxLmProvider
 from providers.mlx_vlm import MlxVlmProvider
 from providers.omlx import OmlxProvider
+from providers.splash import SplashProvider
 from scheduling import ModelNotFound, Scheduler
 import uvicorn
 
@@ -62,15 +63,15 @@ DEFAULT_YAALLB_CONFIG = {
 #     model loaded until /v1/models already answers (wait_server_ready): by the
 #     time a request is forwarded, everything it says about this request is
 #     final. Retrying a deterministic 400 ten times only hides it.
-#   - mlx-vlm and omlx verify model readiness (/health model_ready=True and
-#     POST /v1/models/{id}/load) before loadModel returns, so any non-200 on
-#     /chat/completions is an upstream error for this request.
+#   - mlx-vlm, omlx, and splash verify model readiness (/health model_ready=True,
+#     POST /v1/models/{id}/load, or GET /ready == 200) before loadModel returns,
+#     so any non-200 on /chat/completions is an upstream error for this request.
 # llama_cpp, dflash-mlx, and mlx-lm keep being treated as still starting up on a non-200.
-_RELAYS_UPSTREAM_ERRORS = ("lms", "ds4", "mlx-vlm", "omlx")
+_RELAYS_UPSTREAM_ERRORS = ("lms", "ds4", "mlx-vlm", "omlx", "splash")
 
 # Spawned subprocess providers whose load_state tracks readiness on connection
 # and startup retries.
-_SPAWNED_PROVIDERS = ("llama_cpp", "ds4", "dflash-mlx", "mlx-lm", "mlx-vlm", "omlx")
+_SPAWNED_PROVIDERS = ("llama_cpp", "ds4", "dflash-mlx", "mlx-lm", "mlx-vlm", "omlx", "splash")
 
 PROVIDER_TYPES = {
     "lms": LMStudioProvider,
@@ -80,6 +81,7 @@ PROVIDER_TYPES = {
     "mlx-lm": MlxLmProvider,
     "mlx-vlm": MlxVlmProvider,
     "omlx": OmlxProvider,
+    "splash": SplashProvider,
 }
 
 # YAALLB-internal per-model override keys: they configure YAALLB behavior

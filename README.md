@@ -4,7 +4,7 @@
 
 A VRAM-aware LLM load balancer, quick and dirty, to point to your existing LLM runners.
 
-Currently targets LM Studio, antirez/ds4, llama.cpp, dflash-mlx, mlx-lm, mlx-vlm, and oMLX. More may be supported later.
+Currently targets LM Studio, antirez/ds4, llama.cpp, dflash-mlx, mlx-lm, mlx-vlm, oMLX, and Splash. More may be supported later.
 
 You can specify a VRAM limit on your Apple Silicon Mac in MB, and YAALLB will set `iogpu.wired_limit_mb` to that limit and respect your memory by evicting the least-impact resident models when a new load would exceed the budget.
 
@@ -15,7 +15,7 @@ main.py            FastAPI app, OpenAI-compatible routes, CLI launcher
 scheduling.py      VRAM-aware model scheduler and eviction
 log.py             Colored, ISO-timestamped logging to stderr
 abstractions/      Base types: Provider, Model, ModelDescriptor, LoadOptions; routing
-providers/         Concrete providers: LMStudioProvider, DwarfStarProvider, LlamaCppProvider, DflashProvider, MlxLmProvider, MlxVlmProvider, OmlxProvider
+providers/         Concrete providers: LMStudioProvider, DwarfStarProvider, LlamaCppProvider, DflashProvider, MlxLmProvider, MlxVlmProvider, OmlxProvider, SplashProvider
 tools/             ds4_estimate.c + ds4_spec_probe.c + ds4-estimate.mk: footprint estimator built inside your ds4 tree
 config.json        Provider instances per type ("lms", "ds4", "llama_cpp", ...)
 tests/             pytest suite
@@ -986,12 +986,42 @@ YAALLB excludes those table tensors from the `omlx` VRAM total (adding a 32 MiB 
 - **DeepSeek V4.1 Flash** (`deepseek_v41`): keys listed in `omlx_deepseek_v41.engram_tables` (converted oMLX checkpoints) or tensors whose names contain `.engram.embed.` (original and MLX checkpoints).
 - **Tencent Hy4 Flash** (`hy_v4_flash`, `hy_v4`): tensors whose names contain `.engram_layer.multi_head_embedding.` (covers `embedding.weight`, `embedding.scales`, and `embedding.biases` while keeping `lookup_table` and projections).
 
+#### splash
+
+`splash` spawns `splash serve` on load and terminates the process with SIGTERM on unload.
+Each instance serves one model under `alias`, passes `--no-webui` and `--idle-release off` by default, and polls `GET /ready` until Splash returns 200.
+YAALLB resolves bare binaries from `/opt/homebrew/bin`, `/usr/local/bin`, and `~/.local/bin` before `PATH`.
+
+| key              | default     | required                                                                     |
+| ---------------- | ----------- | ---------------------------------------------------------------------------- |
+| `model_ref`      | —           | yes — Hugging Face model ID (`OWNER/REPO[:VARIANT]`, e.g. `:UD-Q4_K_M`)      |
+| `alias`          | —           | yes — OpenAI model ID that this instance publishes                           |
+| `host`           | `127.0.0.1` | no — bind address and reverse-proxy target                                   |
+| `port`           | `8000`      | no — bind port and reverse-proxy target                                      |
+| `binary`         | `splash`    | no — program to run (resolved from Homebrew, local bin, then PATH)           |
+| `api_key`        | —           | no — API key passed via `SPLASH_API_KEY` env var and `Authorization` header  |
+| `ctx_length`     | —           | no — provider-level context length (emits `--max-context`)                   |
+| `options`        | `{}`        | no — `splash serve` engine, memory, cache, and sampling CLI flags            |
+| `extra_options`  | —           | no — extra raw flags appended verbatim                                       |
+| `env`            | `{}`        | no — extra environment variables for the child process                       |
+| `ready_timeout`  | `180`       | no — seconds to wait for `GET /ready` to return 200                          |
+| `vram_overrides` | `{}`        | no — map of model ID to manual VRAM override in MiB                          |
+| `vram_mib`       | —           | no — provider-level manual VRAM override in MiB                              |
+
+`options` supports all engine, memory, cache, reasoning, and sampling double-dash flags from Splash's `docs/api.md` and `splash serve --help`, including `max_memory`, `max_context`, `ple_memory`, `expert_memory`, `sparse_kv_memory`, `weights`, `kv_format`, `state_format`, `cached_states`, `idle_release`, `max_cache_disk`, `max_cache_disk_writes`, `cache_history_spacing`, `persistent_cache`, `cache_dir`, `sampling_default` (dict or list of `NAME=VALUE`), `reasoning_effort`, `default_reasoning_effort`, `thinking_token_budget`, `strict_thinking`, `thinking_end_text`, `chat_template_file`, `max_request_size`, `max_image_pixels`, `request_timeout`, `shutdown_timeout`, `queue_size`, `max_concurrent_requests`, `decode_share`, `disable_ane`, `recalibrate_ane`, `activations`, `loop_adapter`, `verify_rows`, `allow_idle_sleep`, `language_only`, `offline`, `model_dir`, `mmproj`, `revision`, `draft_model`, `draft_revision`, `served_model_name`, `announce_served_name`, `allowed_host`, `allowed_origin`, and `no_webui`.
+
+**GPU and ANE memory residency** — YAALLB checks manual overrides first (`model_overrides.<id>.vram_mib`, then `vram_overrides.<id>`, then `vram_mib`).
+Without an override, YAALLB parses GGUF headers or MLX safetensors headers in pure Python and computes unified memory residency across both GPU (Metal) and ANE (Apple Neural Engine):
+
+- **GPU / Metal:** target weights (with `--weights auto` scaling 16-bit projections to Q8_0), PLE row cache (`--ple-memory auto` streams the table from SSD through a small RAM cache, while `off` keeps the full table resident), MoE routed experts (or `--expert-memory SIZE`), vision projector (`mmproj*.gguf` unless `--language-only`), DFlash2 draft model (quantized to 4-bit), paged KV cache (`int8` or `bf16`) plus 89 bytes/token lookup index, GDN recurrent lane states (`fp32` or `bf16`) plus SSD staging buffer, fixed runtime reserves and arenas, and ANE FFN Metal/IOSurface buffers (`AneFfn::plannedBytes`) on dense FFN targets.
+- **ANE service (`aned`):** for dense FFN targets (such as `Qwen3.8-27B`) when `--disable-ane` is not set, YAALLB adds the compiled ANE program intermediate buffers held by `aned` outside Metal. `--max-memory` caps Metal residency while keeping `aned` residency in the total. MoE targets (such as `Qwen4-35B-A3B`) report zero ANE residency.
+
 ## Graceful shutdown
 
 On exit (Ctrl-C/SIGTERM), YAALLB flushes queued and in-flight requests, then
 unloads every resident model: LM Studio instances get the unload API route
 called, and spawned instances (`ds4`, `llama_cpp`, `dflash-mlx`, `mlx-lm`,
-`mlx-vlm`, `omlx`) terminate their server process.
+`mlx-vlm`, `omlx`, `splash`) terminate their server process.
 
 ## Roadmap
 

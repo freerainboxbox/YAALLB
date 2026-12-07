@@ -5,6 +5,7 @@ from .lmstudio import LMStudioProvider
 from .mlx_lm import MlxLmProvider
 from .mlx_vlm import MlxVlmProvider
 from .omlx import OmlxProvider
+from .splash import SplashProvider
 
 __all__ = [
     "DflashProvider",
@@ -14,4 +15,5 @@ __all__ = [
     "MlxLmProvider",
     "MlxVlmProvider",
     "OmlxProvider",
+    "SplashProvider",
 ]
